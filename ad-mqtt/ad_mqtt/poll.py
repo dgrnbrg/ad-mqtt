@@ -126,6 +126,8 @@ class Manager:
             # Now that the fd is registered, we can notify others that the
             # links is ready to read or write.
             link.signal_connected.emit(link, True)
+            if getattr(link, "has_pending_write", None) and link.has_pending_write():
+                link.poll(time.time())
 
         # For unconnected links, store them for later checking.
         else:
@@ -186,6 +188,9 @@ class Manager:
         time_out = Manager.min_time_out if time_out is None else time_out
         if self.unconnected:
             time_out = min(time_out, self.unconnected_time_out)
+        if any(getattr(link, "has_pending_write", None) and link.has_pending_write()
+               for link in self.links.values()):
+            time_out = min(time_out, 0.1)
 
         time_out *= 1000  # sec->msec
 

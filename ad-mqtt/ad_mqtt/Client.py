@@ -1,7 +1,10 @@
 # pylint: disable=attribute-defined-outside-init
+import collections
 import errno
 import logging
+import re
 import socket
+import time
 from .Link import Link
 import alarmdecoder.event as ADE
 
@@ -15,16 +18,51 @@ class Client (Link):
     on_read = ADE.event.Event("Read cb.  f(link, bytes)")
     on_write = ADE.event.Event("Written db.  f(link, data)")
 
-    def __init__(self, host='', port=10000, reconnect_dt=30):
+    def __init__(self, host='', port=10000, reconnect_dt=30,
+                 min_cmd_interval=0.6):
         Link.__init__(self)
         self.addr = (host, port)
         self.reconnect_dt = reconnect_dt
+        self.min_cmd_interval = min_cmd_interval
         self._init_vars()
 
     #-----------------------------------------------------------------------
     def is_connected(self):
         """Return True if the socket is connected and not closing."""
         return self.socket is not None and not self.isClosing
+
+    #-----------------------------------------------------------------------
+    @staticmethod
+    def _format_cmd_for_log(cmd):
+        if re.match(rb"^[0-9*#]", cmd):
+            return "<redacted keypad cmd (%d bytes)>" % len(cmd)
+        return repr(cmd)
+
+    #-----------------------------------------------------------------------
+    def has_pending_write(self):
+        """Return True if data is currently buffered or queued for writing."""
+        return bool(self._write_buf or self._cmd_queue)
+
+    #-----------------------------------------------------------------------
+    def _maybe_pump_write(self, t):
+        if self._write_buf or not self._cmd_queue:
+            return False
+        if t < self._next_write_time:
+            return False
+
+        cmd = self._cmd_queue.popleft()
+        LOG.info("Sending AD2Pi command %s (queued=%d)",
+                 self._format_cmd_for_log(cmd), len(self._cmd_queue))
+        self._write_buf = cmd
+        self.signal_needs_write.emit(self, True)
+        return True
+
+    #-----------------------------------------------------------------------
+    def poll(self, t):
+        """Ensure buffered data requests POLLOUT and release paced commands."""
+        if self._write_buf and self.is_connected():
+            self.signal_needs_write.emit(self, True)
+        self._maybe_pump_write(t)
 
     #-----------------------------------------------------------------------
     def write(self, data):
@@ -34,12 +72,15 @@ class Client (Link):
         if not isinstance(data, bytes):
             data = data.encode("utf-8")
 
-        LOG.debug("Adding %s bytes to write buffer of %s bytes: '%s'",
-                  len(data), len(self._write_buf), data)
-        self._write_buf += data
+        parts = data.split(b"\r")
+        chunks = [c + b"\r" for c in parts[:-1]]
+        if parts[-1]:
+            chunks.append(parts[-1])
 
-        # Only need to emit if there was no data in the buffer already.
-        self.signal_needs_write.emit(self, True)
+        LOG.debug("Queueing %d command(s) (%d bytes), queue_len=%d",
+                  len(chunks), len(data), len(self._cmd_queue))
+        self._cmd_queue.extend(chunks)
+        self._maybe_pump_write(time.time())
 
     #-----------------------------------------------------------------------
     def retry_connect_dt(self):
@@ -173,6 +214,8 @@ class Client (Link):
             self._write_buf = self._write_buf[num:]
 
         if not len(self._write_buf):
+            if num:
+                self._next_write_time = t + self.min_cmd_interval
             self.signal_needs_write.emit(self, False)
 
     #-----------------------------------------------------------------------
@@ -204,6 +247,8 @@ class Client (Link):
         self._fileno = None
         self._read_buf = bytes()
         self._write_buf = bytes()
+        self._cmd_queue = collections.deque()
+        self._next_write_time = 0.0
         self.isClosing = False
 
     #-----------------------------------------------------------------------

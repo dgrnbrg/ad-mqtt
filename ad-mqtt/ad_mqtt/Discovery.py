@@ -135,7 +135,6 @@ class Discovery:
             'value_template' : '{{value_json.status}}',
             'command_topic' : bridge.bypass_set_topic,
             'qos' : 1,
-            'retain' : True,
             }
         self.messages.append((topic, payload))
 
@@ -205,6 +204,8 @@ class Discovery:
                 self.messages.append((topic, payload))
 
     def mqtt_connected(self, device, connected):
+        if not connected or not getattr(device, "connected", True):
+            return
         if not self.messages:
             return
 

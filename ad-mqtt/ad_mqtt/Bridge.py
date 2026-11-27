@@ -48,7 +48,7 @@ class Bridge:
             self.on_zone_restore(self.ad, zone_num)
 
     def mqtt_connected(self, device, connected):
-        if not connected:
+        if not connected or not getattr(device, "connected", True):
             return
 
         qos = 1
@@ -67,7 +67,7 @@ class Bridge:
         topic = message.topic
         msg = message.payload.decode("utf-8").strip()
         is_faulted = (msg.lower() == "on")
-        LOG.info("Read virtual fault set '%s': '%s', will mark zone %s as %s", topic, msg, zone.zone, is_faulted)
+        is_retained = getattr(message, "retain", False)
 
         payload = {"status" : "ON" if is_faulted else "OFF"}
         fault_entity = zone.entity + '_fault'
@@ -75,6 +75,25 @@ class Bridge:
         state_topic = self.virtual_zone_state_topic.format(
             unique_id=fault_entity, entity=fault_unique_id)
         self.publish(state_topic, {}, payload)
+
+        if is_retained and not is_faulted:
+            LOG.info("Ignoring retained clear on '%s' for virtual zone %s",
+                     topic, zone.zone)
+            return
+
+        if not is_retained and zone.faulted is is_faulted:
+            LOG.debug("Virtual zone %s already in state %s; skipping command",
+                      zone.zone, is_faulted)
+            return
+
+        dev = getattr(self.ad, "_device", None)
+        if dev is not None and hasattr(dev, "is_connected") and not dev.is_connected():
+            LOG.warning("Ignoring virtual fault set '%s' for zone %s: AlarmDecoder is not connected",
+                        topic, zone.zone)
+            return
+
+        LOG.info("Read virtual fault set '%s': '%s' (retain=%s), marking zone %s as %s",
+                 topic, msg, is_retained, zone.zone, is_faulted)
         if is_faulted:
             self.ad.fault_zone(zone.zone)
         else:
@@ -87,12 +106,11 @@ class Bridge:
             return
 
         msg = message.payload.decode("utf-8")
-        LOG.info("Read panel set '%s'", msg)
 
         dev = getattr(self.ad, "_device", None)
         if dev is not None and hasattr(dev, "is_connected") and not dev.is_connected():
-            LOG.warning("Ignoring panel set '%s': AlarmDecoder is not connected",
-                        msg)
+            LOG.warning("Ignoring panel set on '%s': AlarmDecoder is not connected",
+                        message.topic)
             return
 
         try:
@@ -101,12 +119,13 @@ class Bridge:
             LOG.exception("Error decoding panel set message")
             return
 
+        action = data.get("action", None)
+        LOG.info("Read panel set action=%s", action)
+
         input_code = data.get("code", None)
         if input_code != self.code:
-            LOG.error("Invalid alarm code '%s' entered", input_code)
+            LOG.error("Invalid alarm code entered for action '%s'", action)
             return
-
-        action = data.get("action", None)
 
         # TODO: how to report error message?
         keys = ""
@@ -125,7 +144,8 @@ class Bridge:
             LOG.error("Invalid alarm action '%s'", action)
             return
 
-        LOG.info("Arm code: '%s'", keys)
+        LOG.info("Sending panel action '%s'%s", action,
+                 " with bypass" if self.is_bypass else "")
         self.ad.send(keys)
 
     def cb_chime_set(self, client, user_data, message):
@@ -371,6 +391,9 @@ class Bridge:
     def on_close(self, dev):
         LOG.info("on_close")
 
+    def on_sending_received(self, dev, status, message):
+        LOG.info("on_sending_received status=%s message=%r", status, message)
+
     def _connect(self):
         self.ad.on_arm += self.on_arm
         self.ad.on_disarm += self.on_disarm
@@ -391,6 +414,7 @@ class Bridge:
         self.ad.on_expander_message += self.on_expander_message
         self.ad.on_lrr_message += self.on_lrr_message
         self.ad.on_rfx_message += self.on_rfx_message
+        self.ad.on_sending_received += self.on_sending_received
         self.ad.on_open += self.on_open
         self.ad.on_close += self.on_close
 

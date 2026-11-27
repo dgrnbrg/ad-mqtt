@@ -1,4 +1,5 @@
 import logging
+import signal
 import alarmdecoder as AD
 from .Bridge import Bridge
 from .Client import Client
@@ -58,8 +59,21 @@ def run(cfg, alarm_code, devices, restore_all=False):
         if cfg.alarm.restore_on_startup:
             bridge.reset_all_zones()
 
-        while loop.active():
+        stop_requested = False
+
+        def _handle_stop(signum, _frame):
+            nonlocal stop_requested
+            log.info("Received signal %s, shutting down cleanly", signum)
+            stop_requested = True
+
+        signal.signal(signal.SIGTERM, _handle_stop)
+        signal.signal(signal.SIGINT, _handle_stop)
+
+        while loop.active() and not stop_requested:
             loop.select()
+
+        if stop_requested:
+            loop.close_all()
     except:
         log.exception("Unexpected exception")
         raise
